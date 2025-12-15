@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Turn - 语音完整性检测</title>
+    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .container {
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            padding: 40px;
+            max-width: 600px;
+            width: 100%;
+        }
+
+        h1 {
+            color: #333;
+            text-align: center;
+            margin-bottom: 10px;
+            font-size: 28px;
+        }
+
+        .subtitle {
+            text-align: center;
+            color: #666;
+            margin-bottom: 30px;
+            font-size: 14px;
+        }
+
+        .status-card {
+            background: #f8f9fa;
+            border-radius: 10px;
+            padding: 20px;
+            margin-bottom: 20px;
+            border-left: 4px solid #667eea;
+        }
+
+        .status-text {
+            font-size: 16px;
+            color: #333;
+            margin-bottom: 10px;
+        }
+
+        .status-indicator {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 8px;
+            animation: pulse 2s infinite;
+        }
+
+        .status-ready { background: #28a745; }
+        .status-recording { background: #dc3545; }
+        .status-processing { background: #ffc107; }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .controls {
+            display: flex;
+            justify-content: center;
+            gap: 15px;
+            margin-bottom: 30px;
+        }
+
+        button {
+            padding: 12px 30px;
+            border: none;
+            border-radius: 25px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .btn-start {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+        }
+
+        .btn-start:hover:not(:disabled) {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+        }
+
+        .btn-stop {
+            background: #dc3545;
+            color: white;
+        }
+
+        .btn-stop:hover:not(:disabled) {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(220, 53, 69, 0.4);
+        }
+
+        .vad-indicator {
+            margin-bottom: 20px;
+        }
+
+        .vad-label {
+            font-size: 14px;
+            color: #666;
+            margin-bottom: 5px;
+        }
+
+        .vad-bar {
+            height: 30px;
+            background: #e9ecef;
+            border-radius: 15px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        .vad-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #28a745 0%, #20c997 100%);
+            width: 0%;
+            transition: width 0.1s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .results {
+            background: #f8f9fa;
+            border-radius: 10px;
+            padding: 20px;
+            min-height: 150px;
+        }
+
+        .results-title {
+            font-size: 18px;
+            font-weight: 600;
+            color: #333;
+            margin-bottom: 15px;
+            text-align: center;
+        }
+
+        .result-item {
+            background: white;
+            border-radius: 8px;
+            padding: 15px;
+            margin-bottom: 10px;
+            border-left: 4px solid #667eea;
+            animation: slideIn 0.3s ease;
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translateY(-10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .result-prediction {
+            font-size: 20px;
+            font-weight: 700;
+            margin-bottom: 8px;
+        }
+
+        .prediction-complete { color: #28a745; }
+        .prediction-incomplete { color: #dc3545; }
+
+        .result-details {
+            font-size: 14px;
+            color: #666;
+            line-height: 1.6;
+        }
+
+        .result-detail {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 5px;
+        }
+
+        .no-results {
+            text-align: center;
+            color: #999;
+            padding: 40px 0;
+            font-size: 14px;
+        }
+
+        .error-message {
+            background: #f8d7da;
+            color: #721c24;
+            padding: 12px;
+            border-radius: 8px;
+            margin-bottom: 15px;
+            border: 1px solid #f5c6cb;
+            animation: slideIn 0.3s ease;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Smart Turn</h1>
+        <p class="subtitle">实时语音完整性检测系统</p>
+
+        <div class="status-card">
+            <div class="status-text">
+                <span class="status-indicator status-ready" id="statusIndicator"></span>
+                <span id="statusText">正在连接...</span>
+            </div>
+        </div>
+
+        <div class="controls">
+            <button class="btn-start" id="startBtn" onclick="startRecording()" disabled>开始录音</button>
+            <button class="btn-stop" id="stopBtn" onclick="stopRecording()" disabled>停止录音</button>
+        </div>
+
+        <div class="vad-indicator">
+            <div class="vad-label">语音活动检测 (VAD)</div>
+            <div class="vad-bar">
+                <div class="vad-fill" id="vadFill">0%</div>
+            </div>
+        </div>
+
+        <div class="results">
+            <div class="results-title">检测结果</div>
+            <div id="resultsContainer">
+                <div class="no-results">暂无结果，请开始录音</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let socket;
+        let audioContext;
+        let mediaStream;
+        let audioWorkletNode;
+        let isRecording = false;
+
+        // Initialize socket connection
+        function initSocket() {
+            socket = io();
+
+            socket.on('connect', () => {
+                updateStatus('已连接到服务器', 'ready');
+                document.getElementById('startBtn').disabled = false;
+            });
+
+            socket.on('disconnect', () => {
+                updateStatus('与服务器断开连接', 'ready');
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('stopBtn').disabled = true;
+            });
+
+            socket.on('status', (data) => {
+                updateStatus(data.message, data.status);
+            });
+
+            socket.on('vad_result', (data) => {
+                updateVAD(data.is_speech);
+            });
+
+            socket.on('prediction_result', (data) => {
+                displayResult(data);
+            });
+
+            socket.on('error', (data) => {
+                showError(data.message);
+            });
+        }
+
+        function updateStatus(message, status) {
+            const statusText = document.getElementById('statusText');
+            const statusIndicator = document.getElementById('statusIndicator');
+
+            statusText.textContent = message;
+            statusIndicator.className = 'status-indicator status-' + status;
+        }
+
+        function updateVAD(isSpeech) {
+            const vadFill = document.getElementById('vadFill');
+            if (isSpeech) {
+                vadFill.style.width = '100%';
+                vadFill.textContent = '检测到语音';
+            } else {
+                vadFill.style.width = '0%';
+                vadFill.textContent = '静音';
+            }
+        }
+
+        function displayResult(result) {
+            const container = document.getElementById('resultsContainer');
+
+            // Remove "no results" message
+            const noResults = container.querySelector('.no-results');
+            if (noResults) {
+                noResults.remove();
+            }
+
+            const resultDiv = document.createElement('div');
+            resultDiv.className = 'result-item';
+
+            const predClass = result.prediction === 'Complete' ? 'prediction-complete' : 'prediction-incomplete';
+            const predText = result.prediction === 'Complete' ? '✓ 语音完整' : '✗ 语音不完整';
+
+            resultDiv.innerHTML = `
+                <div class="result-prediction ${predClass}">${predText}</div>
+                <div class="result-details">
+                    <div class="result-detail">
+                        <span>置信度:</span>
+                        <span><strong>${(result.probability * 100).toFixed(2)}%</strong></span>
+                    </div>
+                    <div class="result-detail">
+                        <span>音频时长:</span>
+                        <span>${result.duration.toFixed(2)}秒</span>
+                    </div>
+                    <div class="result-detail">
+                        <span>推理时间:</span>
+                        <span>${result.inference_time_ms.toFixed(2)}ms</span>
+                    </div>
+                </div>
+            `;
+
+            // Insert at the top
+            container.insertBefore(resultDiv, container.firstChild);
+
+            // Keep only last 5 results
+            while (container.children.length > 5) {
+                container.removeChild(container.lastChild);
+            }
+        }
+
+        function showError(message) {
+            const container = document.getElementById('resultsContainer');
+            const errorDiv = document.createElement('div');
+            errorDiv.className = 'error-message';
+            errorDiv.textContent = '错误: ' + message;
+            container.insertBefore(errorDiv, container.firstChild);
+
+            // Auto remove after 5 seconds
+            setTimeout(() => errorDiv.remove(), 5000);
+        }
+
+        async function startRecording() {
+            try {
+                // Request microphone access
+                mediaStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        channelCount: 1,
+                        sampleRate: 16000,
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    }
+                });
+
+                // Create audio context
+                audioContext = new AudioContext({ sampleRate: 16000 });
+                const source = audioContext.createMediaStreamSource(mediaStream);
+
+                // Create processor
+                await audioContext.audioWorklet.addModule(createWorkletCode());
+                audioWorkletNode = new AudioWorkletNode(audioContext, 'audio-processor');
+
+                audioWorkletNode.port.onmessage = (event) => {
+                    // Send audio data to server
+                    if (socket && socket.connected) {
+                        socket.emit('audio_data', { audio: event.data });
+                    }
+                };
+
+                source.connect(audioWorkletNode);
+                audioWorkletNode.connect(audioContext.destination);
+
+                isRecording = true;
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('stopBtn').disabled = false;
+                updateStatus('正在录音...', 'recording');
+            } catch (err) {
+                console.error('Error starting recording:', err);
+                showError('无法访问麦克风: ' + err.message);
+            }
+        }
+
+        function stopRecording() {
+            if (audioWorkletNode) {
+                audioWorkletNode.disconnect();
+                audioWorkletNode = null;
+            }
+
+            if (audioContext) {
+                audioContext.close();
+                audioContext = null;
+            }
+
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+                mediaStream = null;
+            }
+
+            isRecording = false;
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            updateStatus('已停止录音', 'ready');
+            updateVAD(false);
+        }
+
+        function createWorkletCode() {
+            const workletCode = `
+                class AudioProcessor extends AudioWorkletProcessor {
+                    constructor() {
+                        super();
+                        this.bufferSize = 512;
+                        this.buffer = new Float32Array(this.bufferSize);
+                        this.bufferIndex = 0;
+                    }
+
+                    process(inputs, outputs, parameters) {
+                        const input = inputs[0];
+                        if (input.length > 0) {
+                            const channelData = input[0];
+
+                            for (let i = 0; i < channelData.length; i++) {
+                                this.buffer[this.bufferIndex++] = channelData[i];
+
+                                if (this.bufferIndex >= this.bufferSize) {
+                                    // Send buffer to main thread
+                                    this.port.postMessage(this.buffer.slice());
+                                    this.bufferIndex = 0;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                }
+
+                registerProcessor('audio-processor', AudioProcessor);
+            `;
+
+            const blob = new Blob([workletCode], { type: 'application/javascript' });
+            return URL.createObjectURL(blob);
+        }
+
+        // Initialize on page load
+        window.addEventListener('load', () => {
+            initSocket();
+        });
+
+        // Cleanup on page unload
+        window.addEventListener('beforeunload', () => {
+            if (isRecording) {
+                stopRecording();
+            }
+        });
+    </script>
+</body>
+</html>

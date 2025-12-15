@@ -29,7 +29,7 @@ TEMP_OUTPUT_WAV = "temp_output.wav"
 ONNX_MODEL_URL = (
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 )
-ONNX_MODEL_PATH = "silero_vad.onnx"
+ONNX_MODEL_PATH = "/data/workspace/model/turn/silero_vad.onnx"
 
 # Reset VAD internal state every N seconds
 MODEL_RESET_STATES_TIME = 5.0
