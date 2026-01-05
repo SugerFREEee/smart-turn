@@ -54,19 +54,29 @@ def log_model_structure(model, config):
     log.info(f"Trainable parameters: {trainable_params:,}")
     log.info(f"Non-trainable parameters: {total_params - trainable_params:,}")
 
-    # Get Whisper encoder layer information
+    # Log encoder information (兼容 Whisper/SenseVoice 等不同实现)
     if hasattr(model, 'encoder'):
-        encoder_layers = len(model.encoder.layers)
-        log.info(f"Whisper Encoder Layers: {encoder_layers}")
+        encoder = model.encoder
+        log.info(f"Encoder type: {encoder.__class__.__name__}")
 
-        # Get first layer info for dimensions
-        if encoder_layers > 0:
-            first_layer = model.encoder.layers[0]
-            if hasattr(first_layer, 'self_attn'):
-                self_attn = first_layer.self_attn
-                embed_dim = self_attn.embed_dim
-                num_heads = self_attn.num_heads
-                log.info(f"  Encoder embed_dim: {embed_dim}, num_heads: {num_heads}")
+        if hasattr(encoder, 'layers'):
+            encoder_layers = len(encoder.layers)
+            log.info(f"  Encoder layers: {encoder_layers}")
+
+            if encoder_layers > 0:
+                first_layer = encoder.layers[0]
+                if hasattr(first_layer, 'self_attn'):
+                    self_attn = first_layer.self_attn
+                    embed_dim = getattr(self_attn, 'embed_dim', 'N/A')
+                    num_heads = getattr(self_attn, 'num_heads', 'N/A')
+                    log.info(f"    embed_dim: {embed_dim}, num_heads: {num_heads}")
+        else:
+            output_size_attr = getattr(encoder, "output_size", None)
+            if callable(output_size_attr):
+                try:
+                    log.info(f"  Encoder output size: {output_size_attr()}")
+                except Exception as exc:
+                    log.info(f"  Encoder output size unavailable: {exc}")
 
     # Log classifier structure
     if hasattr(model, 'classifier'):

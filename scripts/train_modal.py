@@ -23,16 +23,15 @@ image = (
         "numpy==2.3.4",
         "librosa",
         "soundfile",
-        "wandb",
         "torchaudio==2.9.0",
         "torchcodec==0.8.1",
         "onnx==1.19.1",
         "onnxruntime-gpu==1.23.2",
         "onnxscript==0.5.6",
     )
-    .add_local_python_source("logger")
-    .add_local_python_source("train")
-    .add_local_python_source("benchmark")
+    .add_local_python_source("../logger")
+    .add_local_python_source("../models/whisper/train")
+    .add_local_python_source("../benchmark")
 )
 
 
@@ -43,10 +42,12 @@ image = (
     cpu=8.0,
     volumes={"/data": volume},
     timeout=86400,
-    secrets=[modal.Secret.from_name("wandb-secret")],
 )
 def training_run(run_name_suffix: str):
-    import train
+    import sys
+    import os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+    from models.whisper import train
     return train.do_training_run(run_name_suffix=run_name_suffix)
 
 
@@ -56,10 +57,12 @@ def training_run(run_name_suffix: str):
     cpu=16.0,
     volumes={"/data": volume},
     timeout=86400,
-    secrets=[modal.Secret.from_name("wandb-secret")],
 )
 def quantization_run(fp32_model_path: str):
-    import train
+    import sys
+    import os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+    from models.whisper import train
     return train.do_quantization_run(
         fp32_model_path=fp32_model_path,
     )
@@ -72,10 +75,12 @@ def quantization_run(fp32_model_path: str):
     cpu=8.0,
     volumes={"/data": volume},
     timeout=86400,
-    secrets=[modal.Secret.from_name("wandb-secret")],
 )
 def benchmark_run(model_root: List[str]):
-    import train
+    import sys
+    import os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+    from models.whisper import train
     model_paths = glob.glob(f"{model_root}/*.onnx")
     return train.do_benchmark_run(model_paths=model_paths)
 

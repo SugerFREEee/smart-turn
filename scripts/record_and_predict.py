@@ -1,8 +1,12 @@
 import os
+import sys
 import time
 import math
 import urllib.request
 from collections import deque
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import numpy as np
 import pyaudio

@@ -1,11 +1,15 @@
+import glob
 import os
+import sys
 from dataclasses import dataclass
 from typing import List, Dict, Union
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
 import numpy as np
 import onnx
 import torch
-import wandb
 from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantType, quant_pre_process, \
     QuantFormat, CalibrationMethod
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
@@ -25,6 +29,17 @@ from transformers.training_args import TrainingArguments
 from benchmark import benchmark
 from datasets import load_dataset, concatenate_datasets, load_from_disk
 from logger import log, log_model_structure, log_dataset_statistics, log_dependencies, ProgressLoggerCallback
+
+DEFAULT_HF_CACHE_DIR = os.environ.get("HF_DATASETS_CACHE")
+if not DEFAULT_HF_CACHE_DIR:
+    DEFAULT_HF_CACHE_DIR = "/data/workspace/pipecat/cache/hf-datasets"
+    os.environ["HF_DATASETS_CACHE"] = DEFAULT_HF_CACHE_DIR
+os.makedirs(DEFAULT_HF_CACHE_DIR, exist_ok=True)
+
+DEFAULT_PYTORCH_ALLOC_CONF = os.environ.get("PYTORCH_ALLOC_CONF")
+if not DEFAULT_PYTORCH_ALLOC_CONF:
+    DEFAULT_PYTORCH_ALLOC_CONF = "expandable_segments:True,max_split_size_mb:64"
+    os.environ["PYTORCH_ALLOC_CONF"] = DEFAULT_PYTORCH_ALLOC_CONF
 
 CONFIG = {
     "run_name_prefix": "v3.1",
@@ -46,6 +61,15 @@ CONFIG = {
 
     "onnx_opset_version": 18,
     "calibration_dataset_size": 1024,
+
+    "dataloader_num_workers": 4,
+    "dataloader_prefetch_factor": 2,
+
+    # Memory optimization settings
+    "gradient_accumulation_steps": 1,
+    "gradient_checkpointing": False,
+    "fp16": False,
+    "bf16": False,
 }
 
 
@@ -183,6 +207,12 @@ class ONNXCalibrationDataReader(CalibrationDataReader):
 def export_to_onnx_fp32(model, output_path, config):
     """Export model to ONNX FP32 format"""
     try:
+        try:
+            import onnxscript  # noqa: F401
+        except ModuleNotFoundError:
+            log.warning("onnxscript 未安装，跳过 ONNX 导出。请运行 `pip install onnxscript` 后重试。")
+            return None
+
         log.info("Exporting model to ONNX FP32...")
 
         class ONNXExportWrapper(torch.nn.Module):
@@ -304,9 +334,34 @@ def quantize_onnx_model(
 
 def load_dataset_at(path: str):
     if path.startswith('/'):
-        return load_from_disk(path)["train"]
+        dataset_dir = path
+        try:
+            return load_from_disk(dataset_dir)["train"]
+        except FileNotFoundError:
+            return _load_parquet_dataset(dataset_dir)
     else:
         return load_dataset(path)["train"]
+
+
+def _load_parquet_dataset(dataset_dir: str):
+    data_dir = os.path.join(dataset_dir, "data")
+    parquet_pattern = os.path.join(data_dir, "*.parquet")
+    parquet_files = sorted(glob.glob(parquet_pattern))
+
+    if not parquet_files:
+        raise FileNotFoundError(
+            f"Dataset directory {dataset_dir} is missing Hugging Face artifacts and no parquet files were found "
+            f"under {parquet_pattern}"
+        )
+
+    log.info(f"Loading dataset from parquet shards at {dataset_dir} ({len(parquet_files)} files)")
+    dataset = load_dataset(
+        "parquet",
+        data_files={"train": parquet_files},
+        split="train",
+        cache_dir=DEFAULT_HF_CACHE_DIR
+    )
+    return dataset
 
 
 def truncate_audio_to_last_n_seconds(audio_array, n_seconds=8, sample_rate=16000):
@@ -478,18 +533,15 @@ class ExternalEvaluationCallback(TrainerCallback):
 
             metrics = compute_metrics((probs, labels))
 
-            external_metrics = {
-                f"exttest/{dataset_name}_{k}": v
-                for k, v in metrics.items()
-            }
-
-            external_metrics[f"exttest/{dataset_name}_prob_dist"] = wandb.Histogram(probs)
-
-            external_metrics[f"train/global_step"] = state.global_step
-
             accuracies[dataset_name] = metrics["accuracy"]
 
-            wandb.log(external_metrics)
+            log.info(
+                f"[step {state.global_step}] External eval exttest/{dataset_name} - "
+                f"accuracy={metrics['accuracy']:.4f}, precision={metrics['precision']:.4f}, "
+                f"recall={metrics['recall']:.4f}, f1={metrics['f1']:.4f}, "
+                f"true_pos={metrics['true_positives']}, false_pos={metrics['false_positives']}, "
+                f"true_neg={metrics['true_negatives']}, false_neg={metrics['false_negatives']}"
+            )
 
             self._process_category_metrics(dataset, probs, labels, preds, language_metrics,
                                            column_name='language', default_value='unknown-error')
@@ -505,14 +557,6 @@ class ExternalEvaluationCallback(TrainerCallback):
 
             accuracy_values = list(accuracies.values())
             mean_accuracy = sum(accuracy_values) / len(accuracy_values)
-
-            wandb.log({
-                "exttest/lowest_accuracy": lowest_accuracy,
-                "exttest/lowest_accuracy_dataset": lowest_accuracy_dataset,
-                "exttest/mean_accuracy": mean_accuracy,
-                "exttest/accuracy_variance": np.var(accuracy_values),
-                "train/global_step": state.global_step
-            })
 
             log.info(f"Overall accuracy metrics:")
             log.info(f"  Lowest accuracy across all test datasets: {lowest_accuracy:.4f} ({lowest_accuracy_dataset})")
@@ -557,18 +601,7 @@ class ExternalEvaluationCallback(TrainerCallback):
 
             metrics = compute_metrics((cat_probs, cat_labels))
 
-            category_specific_metrics = {
-                f"exttest/{metric_prefix}_{category}_{k}": v
-                for k, v in metrics.items()
-            }
-
-            category_specific_metrics[f"exttest/{metric_prefix}_{category}_prob_dist"] = wandb.Histogram(cat_probs)
-            category_specific_metrics[f"exttest/{metric_prefix}_{category}_sample_count"] = len(cat_labels)
-            category_specific_metrics["train/global_step"] = global_step
-
             category_accuracies[category] = metrics["accuracy"]
-
-            wandb.log(category_specific_metrics)
 
             log.info(f"{metric_prefix.capitalize()} {category} metrics: accuracy={metrics['accuracy']:.4f}, "
                      f"precision={metrics['precision']:.4f}, recall={metrics['recall']:.4f}, "
@@ -582,22 +615,6 @@ class ExternalEvaluationCallback(TrainerCallback):
             best_category = max(category_accuracies.keys(), key=lambda k: category_accuracies[k])
             worst_category = min(category_accuracies.keys(), key=lambda k: category_accuracies[k])
 
-            summary_metrics = {
-                f"exttest/{metric_prefix}_min_accuracy": min_accuracy,
-                f"exttest/{metric_prefix}_max_accuracy": max_accuracy,
-                f"exttest/{metric_prefix}_mean_accuracy": mean_accuracy,
-                f"exttest/{metric_prefix}_accuracy_range": max_accuracy - min_accuracy,
-                f"exttest/best_performing_{metric_prefix}": best_category,
-                f"exttest/worst_performing_{metric_prefix}": worst_category,
-                f"exttest/{metric_prefix}_categories_evaluated": len(category_accuracies),
-                "train/global_step": global_step
-            }
-
-            if len(category_accuracies) > 1:
-                summary_metrics[f"exttest/{metric_prefix}_accuracy_std"] = np.std(list(category_accuracies.values()))
-
-            wandb.log(summary_metrics)
-
             category_type = metric_prefix.replace('_', ' ')
             log.info(f"{category_type.capitalize()} performance summary:")
             log.info(f"  Best performing {category_type}: {best_category} ({category_accuracies[best_category]:.4f})")
@@ -605,16 +622,6 @@ class ExternalEvaluationCallback(TrainerCallback):
                 f"  Worst performing {category_type}: {worst_category} ({category_accuracies[worst_category]:.4f})")
             log.info(f"  Mean accuracy across {category_type}s: {mean_accuracy:.4f}")
             log.info(f"  Accuracy range: {max_accuracy - min_accuracy:.4f}")
-
-        if category_metrics:
-            total_samples = sum(len(data['labels']) for data in category_metrics.values())
-            distribution_metrics = {
-                f"exttest/{metric_prefix}_{category}_percentage": (len(
-                    category_metrics[category]['labels']) / total_samples) * 100
-                for category in category_metrics.keys()
-            }
-            distribution_metrics["train/global_step"] = global_step
-            wandb.log(distribution_metrics)
 
 
 def compute_metrics(eval_pred):
@@ -644,14 +651,11 @@ def final_evaluate(trainer, dataset, split_name):
 
     predictions, labels, probs, preds = get_predictions_and_labels(trainer, dataset)
 
-    wandb_metrics = {
-        f"final/{split_name}_accuracy": metrics["eval_accuracy"],
-        f"final/{split_name}_precision": metrics["eval_precision"],
-        f"final/{split_name}_recall": metrics["eval_recall"],
-        f"final/{split_name}_f1": metrics["eval_f1"],
-    }
-
-    wandb.log(wandb_metrics)
+    log.info(
+        f"Final {split_name} metrics - accuracy: {metrics['eval_accuracy']:.4f}, "
+        f"precision: {metrics['eval_precision']:.4f}, recall: {metrics['eval_recall']:.4f}, "
+        f"f1: {metrics['eval_f1']:.4f}"
+    )
 
     return metrics, predictions
 
@@ -663,19 +667,13 @@ def do_training_run(run_name_suffix: str):
 
     log.info(f"Starting training run: {run_name}")
 
-    wandb_api_key = os.environ.get("WANDB_API_KEY")
-    if not wandb_api_key:
-        raise ValueError("WANDB_API_KEY environment variable not set")
-
-    wandb_run = wandb.init(
-        project="speech-endpointing",
-        name=run_name,
-        config=CONFIG
-    )
-
-    wandb_run.define_metric(name="exttest/*", step_metric="train/global_step")
-
     model = SmartTurnV3Model.from_pretrained(CONFIG["base_model_name"], num_labels=1, ignore_mismatched_sizes=True)
+
+    # Enable gradient checkpointing if configured
+    if CONFIG.get("gradient_checkpointing", False):
+        model.gradient_checkpointing_enable()
+        log.info("Gradient checkpointing enabled")
+
     feature_extractor = WhisperFeatureExtractor(chunk_length=8) # 8 seconds
 
     log_model_structure(model, CONFIG)
@@ -688,7 +686,7 @@ def do_training_run(run_name_suffix: str):
         per_device_eval_batch_size=CONFIG["eval_batch_size"],
         num_train_epochs=CONFIG["num_epochs"],
         eval_strategy=IntervalStrategy.STEPS,
-        gradient_accumulation_steps=1,
+        gradient_accumulation_steps=CONFIG.get("gradient_accumulation_steps", 1),
         eval_steps=CONFIG["eval_steps"],
         save_steps=CONFIG["save_steps"],
         logging_steps=CONFIG["logging_steps"],
@@ -699,12 +697,16 @@ def do_training_run(run_name_suffix: str):
         warmup_ratio=CONFIG["warmup_ratio"],
         weight_decay=CONFIG["weight_decay"],
         lr_scheduler_type="cosine",
-        report_to=["wandb"],
-        dataloader_num_workers=6,
-        dataloader_prefetch_factor=4,
+        report_to=[],
+        dataloader_num_workers=CONFIG["dataloader_num_workers"],
+        dataloader_prefetch_factor=CONFIG["dataloader_prefetch_factor"],
         dataloader_pin_memory=True,
         tf32=False,
         disable_tqdm=True,
+        # Memory optimization
+        fp16=CONFIG.get("fp16", False),
+        bf16=CONFIG.get("bf16", False),
+        gradient_checkpointing=CONFIG.get("gradient_checkpointing", False),
     )
 
     os.makedirs(training_args.output_dir, exist_ok=True)
@@ -750,11 +752,12 @@ def do_training_run(run_name_suffix: str):
 
     onnx_fp32_model_path = export_to_onnx_fp32(trainer.model, onnx_fp32_path, CONFIG)
 
-    log.info(f"Training and export completed. Models saved to: {final_save_path}")
+    if onnx_fp32_model_path:
+        log.info(f"Training and export completed. Models saved to: {final_save_path}")
+    else:
+        log.info(f"Training completed. 模型已保存至 {final_save_path}，但 ONNX 导出被跳过。")
 
-    wandb.finish()
-
-    return onnx_fp32_model_path
+    return onnx_fp32_model_pathtensor.view
 
 
 def do_quantization_run(fp32_model_path: str):

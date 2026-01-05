@@ -1,6 +1,10 @@
 .idea
 venv
 __pycache__
+*.pyc
+*.pyo
 .torch_hub
 model-v1
 temp_output.wav
+core*
+.claude

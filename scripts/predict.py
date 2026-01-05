@@ -1,6 +1,10 @@
 import librosa
 import sys
+import os
 import numpy as np
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from inference import predict_endpoint
 
